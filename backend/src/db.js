@@ -179,6 +179,20 @@ export async function initDatabase() {
   `);
 
   await db.query(`
+    CREATE TABLE IF NOT EXISTS nav_site_hits (
+      id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+      user_id BIGINT UNSIGNED NOT NULL,
+      site_id BIGINT UNSIGNED NOT NULL,
+      hits INT UNSIGNED NOT NULL DEFAULT 1,
+      last_hit_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+      PRIMARY KEY (id),
+      UNIQUE KEY uk_nav_hits_user_site (user_id, site_id),
+      INDEX idx_nav_hits_user_hits (user_id, hits DESC),
+      INDEX idx_nav_hits_site (site_id)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+  `);
+
+  await db.query(`
     CREATE TABLE IF NOT EXISTS sso_tickets (
       id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
       ticket CHAR(64) NOT NULL,
@@ -261,6 +275,23 @@ export async function initDatabase() {
       CONSTRAINT fk_api_tokens_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
   `);
+
+  // ---- 密钥管控字段（2026-11-12 追加）----
+  // 老库升级：这些列在旧表上不存在，逐列探测后补。用 information_schema 判断而不是
+  // 直接 ALTER，是为了让「已升级过」的库重复启动时不报 duplicate column 中断初始化。
+  await ensureColumns(db, 'api_tokens', {
+    // 允许的来源 IP / CIDR，逗号分隔；空 = 不限来源
+    ip_allowlist: "VARCHAR(500) NOT NULL DEFAULT ''",
+    // 每分钟最大调用次数，0 = 不限
+    rate_limit_per_min: 'INT UNSIGNED NOT NULL DEFAULT 0',
+    // 累计调用上限，0 = 不限；用尽后令牌自动失效
+    quota_total: 'INT UNSIGNED NOT NULL DEFAULT 0',
+    // 已用次数（仅在 quota_total > 0 时递增）
+    quota_used: 'INT UNSIGNED NOT NULL DEFAULT 0',
+    // 用途备注，方便审计时知道这把钥匙是给谁/干什么的
+    note: "VARCHAR(500) NOT NULL DEFAULT ''"
+  });
+
 
   await db.query(`
     CREATE TABLE IF NOT EXISTS api_token_logs (
@@ -371,7 +402,7 @@ export async function initDatabase() {
 }
 
 export async function getSiteGroups(options = {}) {
-  const { user = null, includePermissions = false, hideEmptyGroups = false } = options || {};
+  const { user = null, includePermissions = false, hideEmptyGroups = false, orderByUsage = false } = options || {};
   const db = getPool();
   const [groups] = await db.query('SELECT id, name, description FROM nav_groups ORDER BY sort_order ASC, id ASC');
   const [sites] = await db.query(
@@ -380,6 +411,10 @@ export async function getSiteGroups(options = {}) {
      FROM nav_sites
      ORDER BY sort_order ASC, id ASC`
   );
+
+  // 按使用频率重排：个人的点击权重 > 全站热度 > 管理员设定的 sort_order。
+  // 没有任何点击数据时（新部署/新账号），这一层完全退化为原有顺序，行为不变。
+  const scores = orderByUsage && user ? await getSiteHitScores(user.id) : null;
 
   const byGroup = new Map();
   groups.forEach((group) => byGroup.set(group.id, { ...group, sites: [] }));
@@ -396,12 +431,70 @@ export async function getSiteGroups(options = {}) {
     group.sites.push(mapSite(site, includePermissions));
   });
 
+  if (scores && scores.size > 0) {
+    byGroup.forEach((group) => {
+      // 三级排序，逐级比较、互不串档：
+      //   1) 我自己点了多少次（最高优先，体现个人习惯）
+      //   2) 全站总点击量（我没点过的，让大家都常用的靠前，避免新账号一片原序）
+      //   3) 管理员设定的 sort_order（完全没数据的站点保持原样，稳定排序保证不抖动）
+      group.sites = group.sites
+        .map((site, index) => ({ site, index, score: scores.get(Number(site.id)) || { mine: 0, total: 0 } }))
+        .sort(
+          (a, b) =>
+            (b.score.mine - a.score.mine) ||
+            (b.score.total - a.score.total) ||
+            (a.index - b.index)
+        )
+        .map((entry) => entry.site);
+    });
+  }
+
   const result = [...byGroup.values()];
   return hideEmptyGroups ? result.filter((group) => group.sites.length > 0) : result;
 }
 
 export async function getSiteGroupsForUser(user) {
-  return getSiteGroups({ user, hideEmptyGroups: true });
+  return getSiteGroups({ user, hideEmptyGroups: true, orderByUsage: true });
+}
+
+/**
+ * 记录一次站点点击。用于把常用入口排到前面。
+ * 只做自增，不做去重删除；hits 越大越靠前，last_hit_at 用作平局时的次级依据。
+ */
+export async function recordSiteHit(userId, siteId) {
+  if (!userId || !siteId) return;
+  const db = getPool();
+  await db.query(
+    `INSERT INTO nav_site_hits (user_id, site_id, hits, last_hit_at)
+     VALUES (?, ?, 1, NOW())
+     ON DUPLICATE KEY UPDATE hits = hits + 1, last_hit_at = NOW()`,
+    [userId, siteId]
+  );
+}
+
+/**
+ * 取某个用户的点击热度：Map<siteId, {mine, total}>。
+ * mine = 这个人自己点过多少次；total = 全站总次数（冷启动兜底用）。
+ *
+ * 注意不要用 `mine * 1000 + total` 这种加权求和：全站总量一旦超过 1000
+ * 就会串到个人档位上，出现"个人点 1 次但全站很热"压过"个人点 2 次"的错序。
+ * 排序时按元组逐级比较，各档互不干扰。
+ */
+export async function getSiteHitScores(userId) {
+  const db = getPool();
+  const [rows] = await db.query(
+    `SELECT site_id AS siteId,
+            SUM(hits) AS total,
+            SUM(CASE WHEN user_id = ? THEN hits ELSE 0 END) AS mine
+     FROM nav_site_hits
+     GROUP BY site_id`,
+    [userId || 0]
+  );
+  const scores = new Map();
+  rows.forEach((row) => {
+    scores.set(Number(row.siteId), { mine: Number(row.mine) || 0, total: Number(row.total) || 0 });
+  });
+  return scores;
 }
 
 export async function replaceSiteGroups(value) {
@@ -618,6 +711,13 @@ export async function getPersonalCredentialSecret(userId, credentialId) {
 // ---------------------------------------------------------------------------
 
 // 全站 API 模块与权限定义。前端「API」页面据此渲染权限树，后端据此校验。
+//
+// 设计原则（2026-11-12 重构）：
+// 1. 写操作按 CRUD 拆开，不再用一把 `xxx:write` 通吃。外部系统常常只需要
+//    「只准新增、不准改删」，给通吃权限等于把改删也送出去了。
+// 2. `legacy: true` 的老权限保留在列表里（历史令牌还在用），但前端会标注
+//    「兼容旧版」并默认折叠，引导用户改用细分权限。
+// 3. `implies` 表示细粒度权限隐含的老权限，用于向后兼容老路由的校验。
 export const API_MODULES = [
   {
     key: 'vault',
@@ -626,7 +726,10 @@ export const API_MODULES = [
     permissions: [
       { key: 'vault:read', label: '读取记录', description: '列出凭证与详情，不含密码明文', risk: 'low' },
       { key: 'vault:secret', label: '读取密码明文', description: '解密全部密码，权限最高', risk: 'high' },
-      { key: 'vault:write', label: '新增/修改/删除', description: '允许外部系统改动你的凭证', risk: 'medium' }
+      { key: 'vault:create', label: '仅新增记录', description: '只允许新增凭证，不能修改或删除已有记录', risk: 'medium' },
+      { key: 'vault:update', label: '仅修改记录', description: '只允许修改已有凭证，不能新增或删除', risk: 'medium' },
+      { key: 'vault:delete', label: '仅删除记录', description: '只允许删除凭证，不可恢复', risk: 'high' },
+      { key: 'vault:write', label: '新增/修改/删除（通配）', description: '兼容旧版：等价于新增+修改+删除', risk: 'medium', legacy: true }
     ]
   },
   {
@@ -635,7 +738,10 @@ export const API_MODULES = [
     description: '项目成本与收支记录',
     permissions: [
       { key: 'ledger:read', label: '读取台账', description: '查看成本台账记录与汇总', risk: 'low' },
-      { key: 'ledger:write', label: '登记成本', description: '新增、修改、删除成本记录', risk: 'medium' },
+      { key: 'ledger:create', label: '仅新增记账', description: '只允许登记新成本，不能改动或删除已有记录', risk: 'medium' },
+      { key: 'ledger:update', label: '仅修改记账', description: '只允许修改已有成本记录', risk: 'medium' },
+      { key: 'ledger:delete', label: '仅删除记账', description: '只允许删除成本记录，不可恢复', risk: 'high' },
+      { key: 'ledger:write', label: '新增/修改/删除（通配）', description: '兼容旧版：等价于新增+修改+删除', risk: 'medium', legacy: true },
       { key: 'ledger:export', label: '导出数据', description: '导出台账明细', risk: 'medium' }
     ]
   },
@@ -656,8 +762,35 @@ export const API_MODULES = [
       { key: 'workspace:read', label: '读取工作台', description: '查看工作台数据与待办', risk: 'low' },
       { key: 'workspace:write', label: '更新工作台', description: '写入待办与工作数据', risk: 'medium' }
     ]
+  },
+  {
+    key: 'files',
+    label: '文件工坊',
+    description: '上传文件到文件工坊（191251.xyz），免去每次走 SSO 登录',
+    permissions: [
+      { key: 'files:upload', label: '上传文件', description: '上传文件并拿到公网下载链接，不能删除已有文件', risk: 'medium' },
+      { key: 'files:list', label: '列出已上传', description: '查看本令牌上传过的文件清单', risk: 'low' }
+    ]
   }
 ];
+
+// 老的通配权限 → 其隐含的细粒度权限。校验时若令牌只有老权限，也放行。
+// 反向不成立：只有 `ledger:create` 的令牌**不能**改删。
+export const API_SCOPE_IMPLIES = {
+  'vault:write': ['vault:create', 'vault:update', 'vault:delete'],
+  'ledger:write': ['ledger:create', 'ledger:update', 'ledger:delete']
+};
+
+// 把令牌实际持有的 scopes 展开成「可直接用于校验」的集合（含隐含权限）。
+export function expandApiScopes(scopes) {
+  const list = Array.isArray(scopes) ? scopes.map((s) => String(s || '').trim()).filter(Boolean) : [];
+  const out = new Set(list);
+  for (const scope of list) {
+    for (const implied of API_SCOPE_IMPLIES[scope] || []) out.add(implied);
+  }
+  return out;
+}
+
 
 const API_TOKEN_SCOPES_ALL = API_MODULES.flatMap((module) => module.permissions.map((p) => p.key));
 
@@ -706,32 +839,71 @@ function mapApiToken(row) {
     lastUsedAt: row.lastUsedAt,
     expiresAt: row.expiresAt,
     revokedAt: row.revokedAt,
-    createdAt: row.createdAt
+    createdAt: row.createdAt,
+    // ---- 密钥管控 ----
+    ipAllowlist: row.ipAllowlist || '',
+    rateLimitPerMin: Number(row.rateLimitPerMin || 0),
+    quotaTotal: Number(row.quotaTotal || 0),
+    quotaUsed: Number(row.quotaUsed || 0),
+    quotaLeft: Number(row.quotaTotal || 0) > 0 ? Math.max(0, Number(row.quotaTotal) - Number(row.quotaUsed || 0)) : null,
+    note: row.note || '',
+    ownerUserId: row.ownerUserId !== undefined ? Number(row.ownerUserId) : undefined,
+    ownerNick: row.ownerNick || undefined
   };
 }
 
-export async function createApiToken(userId, { name, scopes, expiresInDays } = {}) {
+// 归一化 IP 白名单：接受逗号/换行/空格分隔，逐项校验 IPv4 / IPv4-CIDR。
+// 校验在写入前完成，避免把非法值存进库后每次请求都要再判。
+export function normalizeIpAllowlist(value) {
+  const raw = Array.isArray(value) ? value.join(',') : String(value || '');
+  const items = raw.split(/[,，\s\n]+/).map((s) => s.trim()).filter(Boolean);
+  const out = [];
+  for (const item of items) {
+    const [ip, bitsRaw] = item.split('/');
+    const parts = ip.split('.');
+    if (parts.length !== 4) throw new Error(`IP 白名单格式不正确：${item}`);
+    for (const part of parts) {
+      if (!/^\d{1,3}$/.test(part) || Number(part) > 255) throw new Error(`IP 白名单格式不正确：${item}`);
+    }
+    if (bitsRaw !== undefined) {
+      if (!/^\d{1,2}$/.test(bitsRaw) || Number(bitsRaw) > 32) throw new Error(`CIDR 前缀不正确：${item}`);
+      out.push(`${parts.map(Number).join('.')}/${Number(bitsRaw)}`);
+    } else {
+      out.push(parts.map(Number).join('.'));
+    }
+  }
+  return [...new Set(out)].join(',');
+}
+
+export async function createApiToken(userId, { name, scopes, expiresInDays, ipAllowlist, rateLimitPerMin, quotaTotal, note } = {}) {
   const plainToken = `xh_vault_${crypto.randomBytes(32).toString('hex')}`;
   const days = Number(expiresInDays);
   const expiresAt = Number.isFinite(days) && days > 0 ? new Date(Date.now() + Math.min(days, 3650) * 86400000) : null;
   const db = getPool();
 
   const [result] = await db.query(
-    `INSERT INTO api_tokens (user_id, name, token_hash, token_prefix, scopes, expires_at)
-     VALUES (?, ?, ?, ?, ?, ?)`,
+    `INSERT INTO api_tokens (user_id, name, token_hash, token_prefix, scopes, expires_at,
+       ip_allowlist, rate_limit_per_min, quota_total, note)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       userId,
       String(name || '').trim().slice(0, 160) || '未命名令牌',
       hashApiToken(plainToken),
       plainToken.slice(0, 16),
       JSON.stringify(normalizeApiTokenScopes(scopes)),
-      expiresAt ? toMysqlDate(expiresAt) : null
+      expiresAt ? toMysqlDate(expiresAt) : null,
+      normalizeIpAllowlist(ipAllowlist),
+      Math.max(0, Math.min(Number(rateLimitPerMin) || 0, 100000)),
+      Math.max(0, Math.min(Number(quotaTotal) || 0, 100000000)),
+      String(note || '').trim().slice(0, 500)
     ]
   );
 
   const [rows] = await db.query(
     `SELECT id, name, token_prefix AS tokenPrefix, scopes, last_used_at AS lastUsedAt,
-       expires_at AS expiresAt, revoked_at AS revokedAt, created_at AS createdAt
+       expires_at AS expiresAt, revoked_at AS revokedAt, created_at AS createdAt,
+       ip_allowlist AS ipAllowlist, rate_limit_per_min AS rateLimitPerMin,
+       quota_total AS quotaTotal, quota_used AS quotaUsed, note
      FROM api_tokens WHERE id = ? LIMIT 1`,
     [result.insertId]
   );
@@ -743,7 +915,9 @@ export async function listApiTokens(userId) {
   const db = getPool();
   const [rows] = await db.query(
     `SELECT id, name, token_prefix AS tokenPrefix, scopes, last_used_at AS lastUsedAt,
-       expires_at AS expiresAt, revoked_at AS revokedAt, created_at AS createdAt
+       expires_at AS expiresAt, revoked_at AS revokedAt, created_at AS createdAt,
+       ip_allowlist AS ipAllowlist, rate_limit_per_min AS rateLimitPerMin,
+       quota_total AS quotaTotal, quota_used AS quotaUsed, note
      FROM api_tokens
      WHERE user_id = ?
      ORDER BY created_at DESC, id DESC`,
@@ -763,6 +937,75 @@ export async function revokeApiToken(userId, tokenId) {
   return result.affectedRows > 0;
 }
 
+// 修改已有令牌的权限与限制。token 明文不重新生成 —— 已接入的系统无需改配置。
+// fields 里只处理显式传入的键（undefined 表示「不改这一项」），
+// 这样才能区分「把配额清零」和「不动配额」。
+//
+// ownerId：令牌归属用户。管理员改他人令牌时必须传真实归属，
+// 否则按操作者 id 过滤会查不到 → 误报 404。普通用户传自己的 id 即可。
+export async function updateApiToken(userId, tokenId, fields = {}, { ownerId = null } = {}) {
+  const db = getPool();
+  const owner = ownerId ?? userId;
+  const [existing] = await db.query(
+    `SELECT id, name, scopes, expires_at AS expiresAt, ip_allowlist AS ipAllowlist,
+       rate_limit_per_min AS rateLimitPerMin, quota_total AS quotaTotal, quota_used AS quotaUsed,
+       note, revoked_at AS revokedAt
+     FROM api_tokens WHERE id = ? AND user_id = ? LIMIT 1`,
+    [tokenId, owner]
+  );
+  if (!existing[0]) return null;
+  const before = mapApiToken(existing[0]);
+
+  const sets = [];
+  const params = [];
+  const push = (column, value) => { sets.push(`${column} = ?`); params.push(value); };
+
+  if (fields.scopes !== undefined) push('scopes', JSON.stringify(normalizeApiTokenScopes(fields.scopes)));
+  if (fields.name !== undefined) push('name', String(fields.name || '').trim().slice(0, 160) || '未命名令牌');
+  if (fields.note !== undefined) push('note', String(fields.note || '').trim().slice(0, 500));
+  if (fields.ipAllowlist !== undefined) push('ip_allowlist', normalizeIpAllowlist(fields.ipAllowlist));
+  if (fields.rateLimitPerMin !== undefined) push('rate_limit_per_min', Math.max(0, Math.min(Number(fields.rateLimitPerMin) || 0, 100000)));
+  if (fields.quotaTotal !== undefined) {
+    const total = Math.max(0, Math.min(Number(fields.quotaTotal) || 0, 100000000));
+    push('quota_total', total);
+    // 调高/设定配额时，已用量高于新上限会导致令牌立刻不可用。
+    // 这里不静默改已用量（那是审计数据），由调用方决定是否 resetQuota。
+    if (fields.resetQuota) push('quota_used', 0);
+  } else if (fields.resetQuota) {
+    push('quota_used', 0);
+  }
+  if (fields.expiresInDays !== undefined) {
+    const days = Number(fields.expiresInDays);
+    const expiresAt = Number.isFinite(days) && days > 0 ? new Date(Date.now() + Math.min(days, 3650) * 86400000) : null;
+    push('expires_at', expiresAt ? toMysqlDate(expiresAt) : null);
+  }
+
+  if (!sets.length) return { apiToken: before, before, changed: [] };
+
+  params.push(tokenId, owner);
+  await db.query(`UPDATE api_tokens SET ${sets.join(', ')} WHERE id = ? AND user_id = ?`, params);
+
+  const [rows] = await db.query(
+    `SELECT id, name, token_prefix AS tokenPrefix, scopes, last_used_at AS lastUsedAt,
+       expires_at AS expiresAt, revoked_at AS revokedAt, created_at AS createdAt,
+       ip_allowlist AS ipAllowlist, rate_limit_per_min AS rateLimitPerMin,
+       quota_total AS quotaTotal, quota_used AS quotaUsed, note
+     FROM api_tokens WHERE id = ? LIMIT 1`,
+    [tokenId]
+  );
+  const after = mapApiToken(rows[0]);
+  // 返回实际变化的字段，供审计日志写清「从什么改成什么」。
+  const changed = [];
+  for (const key of ['name', 'note', 'ipAllowlist', 'rateLimitPerMin', 'quotaTotal', 'quotaUsed', 'expiresAt']) {
+    if (String(before[key] ?? '') !== String(after[key] ?? '')) changed.push({ field: key, from: before[key] ?? null, to: after[key] ?? null });
+  }
+  const beforeScopes = [...(before.scopes || [])].sort().join(',');
+  const afterScopes = [...(after.scopes || [])].sort().join(',');
+  if (beforeScopes !== afterScopes) changed.push({ field: 'scopes', from: before.scopes, to: after.scopes });
+
+  return { apiToken: after, before, changed };
+}
+
 export async function deleteApiToken(userId, tokenId) {
   const db = getPool();
   const [result] = await db.query('DELETE FROM api_tokens WHERE id = ? AND user_id = ?', [tokenId, userId]);
@@ -780,6 +1023,7 @@ export async function resolveApiToken(plainToken) {
   const db = getPool();
   const [rows] = await db.query(
     `SELECT t.id AS tokenId, t.scopes, t.expires_at AS expiresAt, t.revoked_at AS revokedAt,
+       t.ip_allowlist AS ipAllowlist, t.quota_total AS quotaTotal, t.quota_used AS quotaUsed,
        u.id, u.username, u.nick, u.role, u.status
      FROM api_tokens t
      JOIN users u ON u.id = t.user_id
@@ -801,9 +1045,19 @@ export async function resolveApiToken(plainToken) {
     return null;
   }
 
+  // 累计配额用尽 → 令牌等同失效
+  const quotaTotal = Number(row.quotaTotal || 0);
+  const quotaUsed = Number(row.quotaUsed || 0);
+  if (quotaTotal > 0 && quotaUsed >= quotaTotal) {
+    return null;
+  }
+
   return {
     tokenId: row.tokenId,
     scopes: parseTags(row.scopes),
+    ipAllowlist: row.ipAllowlist || '',
+    quotaTotal,
+    quotaUsed,
     user: {
       id: row.id,
       username: row.username,
@@ -817,6 +1071,21 @@ export async function resolveApiToken(plainToken) {
 export async function touchApiTokenLastUsed(tokenId) {
   const db = getPool();
   await db.query('UPDATE api_tokens SET last_used_at = NOW() WHERE id = ?', [tokenId]);
+}
+
+// 配额自增：原子条件更新，避免「先查后写」的并发穿透。
+// 返回 true = 本次调用被允许；false = 配额已用尽。
+// quotaTotal 为 0 表示不限量，直接放行且不写库。
+// 必须 await：早先写成 fire-and-forget 时，连续两次快速请求会读到同一个旧 quota_used，
+// 导致配额形同虚设（实测第 3 次仍返回 200）。
+export async function consumeApiTokenQuota(tokenId, quotaTotal = 0) {
+  if (!Number(quotaTotal)) return true;
+  const db = getPool();
+  const [result] = await db.query(
+    'UPDATE api_tokens SET quota_used = quota_used + 1 WHERE id = ? AND quota_total > 0 AND quota_used < quota_total',
+    [tokenId]
+  );
+  return result.affectedRows > 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -861,6 +1130,8 @@ export async function listAllApiTokens({ userId = null, limit = 500 } = {}) {
     `SELECT t.id, t.user_id AS userId, t.name, t.token_prefix AS tokenPrefix, t.scopes,
        t.last_used_at AS lastUsedAt, t.expires_at AS expiresAt, t.revoked_at AS revokedAt,
        t.created_at AS createdAt,
+       t.ip_allowlist AS ipAllowlist, t.rate_limit_per_min AS rateLimitPerMin,
+       t.quota_total AS quotaTotal, t.quota_used AS quotaUsed, t.note,
        u.username AS ownerUsername, u.nick AS ownerNick, u.role AS ownerRole,
        (SELECT COUNT(*) FROM api_token_logs l WHERE l.token_id = t.id) AS callCount
      FROM api_tokens t
@@ -1773,6 +2044,22 @@ async function seedFromJson() {
     if (error.code !== 'ENOENT') {
       throw error;
     }
+  }
+}
+
+// 通用列补齐：按 {列名: 列定义} 逐个探测并补列。
+// 幂等——已存在的列跳过，所以每次进程启动都能安全执行。
+async function ensureColumns(db, tableName, columnDefs) {
+  const [columns] = await db.query(
+    `SELECT COLUMN_NAME AS columnName
+     FROM INFORMATION_SCHEMA.COLUMNS
+     WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?`,
+    [tableName]
+  );
+  const existing = new Set(columns.map((column) => column.columnName));
+  for (const [name, definition] of Object.entries(columnDefs)) {
+    if (existing.has(name)) continue;
+    await db.query(`ALTER TABLE \`${tableName}\` ADD COLUMN \`${name}\` ${definition}`);
   }
 }
 

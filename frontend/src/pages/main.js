@@ -65,6 +65,15 @@ async function init() {
     loadKeyCount();
     renderGroupFilters();
     renderDirectory();
+    // 卡片点击上报：用事件委托绑一次，目录重绘后无需重新注册。
+    // fire-and-forget —— 上报失败绝不能挡住用户跳转。
+    content.addEventListener('click', (event) => {
+      const card = event.target.closest('.system-card[data-site-id]');
+      if (!card) return;
+      const siteId = Number(card.dataset.siteId);
+      if (!siteId) return;
+      api('/api/nav/hit', { method: 'POST', body: JSON.stringify({ siteId }) }).catch(() => {});
+    });
   } catch (error) {
     if (error.status === 401) {
       redirectToLogin();
@@ -169,7 +178,7 @@ function renderSites(sites) {
     <span class="system-open">进入</span>
   </div>`
         : '';
-      return `<a class="system-card${tags.length ? '' : ' is-bare'}" href="${escapeHtml(siteHref(site))}" target="_blank" rel="noreferrer">
+      return `<a class="system-card${tags.length ? '' : ' is-bare'}" href="${escapeHtml(siteHref(site))}" data-site-id="${escapeHtml(String(site.id || ''))}" target="_blank" rel="noreferrer">
   <span class="system-icon" style="color: ${getSiteIconColor(site)}; --icon-tint: ${getSiteIconColor(site)};">${getSiteIcon(site)}</span>
   <div class="system-card-body">
     <strong>${escapeHtml(site.name)}</strong>

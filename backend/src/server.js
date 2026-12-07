@@ -27,6 +27,7 @@ import {
 import {
   changeOwnPassword,
   cleanExpiredSsoTickets,
+  consumeApiTokenQuota,
   consumeSsoTicket,
   createAdminBackupSnapshot,
   createApiToken,
@@ -39,6 +40,7 @@ import {
   deleteProject,
   deleteUser,
   disableStaleDingTalkUsers,
+  expandApiScopes,
   findUserByDingTalkUserId,
   findUserById,
   findUserByUsername,
@@ -56,6 +58,7 @@ import {
   recordApiTokenCall,
   getSiteGroups,
   getSiteGroupsForUser,
+  recordSiteHit,
   getUserHomeLayout,
   getUserWorkspaceTheme,
   initDatabase,
@@ -74,6 +77,7 @@ import {
   revokeApiToken,
   touchApiTokenLastUsed,
   touchUserLogin,
+  updateApiToken,
   updatePersonalCredential,
   updateProject,
   updateSystemSettings,
@@ -171,7 +175,7 @@ app.use(
     cookie: {
       httpOnly: true,
       sameSite: 'lax',
-      secure: process.env.NODE_ENV === 'production',
+      secure: true, // 站点只走 HTTPS（nginx 终止 TLS，trust proxy 已开）；NODE_ENV 未设时也不能退化成非 Secure
       maxAge: 1000 * 60 * 60 * 8
     }
   })
@@ -519,6 +523,22 @@ app.get('/api/nav/groups', requireLogin, async (req, res, next) => {
   }
 });
 
+// 记录一次站点点击，用于把常用入口排到前面。
+// 前端在卡片被点击时 fire-and-forget 调用，失败不影响跳转。
+app.post('/api/nav/hit', requireLogin, async (req, res, next) => {
+  try {
+    const siteId = parsePositiveId(req.body?.siteId);
+    if (!siteId) {
+      res.status(400).json({ ok: false, message: '站点 ID 无效。' });
+      return;
+    }
+    await recordSiteHit(req.session.user.id, siteId);
+    res.json({ ok: true });
+  } catch (error) {
+    next(error);
+  }
+});
+
 app.get('/api/user/workspace-theme', requireLogin, async (req, res, next) => {
   try {
     res.json({ ok: true, theme: await getUserWorkspaceTheme(req.session.user.id) });
@@ -721,7 +741,7 @@ app.get('/api/v1/vault/credentials/:id', requireApiToken('vault:read'), vaultApi
   }
 });
 
-app.post('/api/v1/vault/credentials', requireApiToken('vault:write'), vaultApiRateLimit, async (req, res) => {
+app.post('/api/v1/vault/credentials', requireApiToken('vault:create'), vaultApiRateLimit, async (req, res) => {
   try {
     const credential = await createPersonalCredential(req.apiUser.id, req.body);
     res.status(201).json({ ok: true, credential });
@@ -730,7 +750,7 @@ app.post('/api/v1/vault/credentials', requireApiToken('vault:write'), vaultApiRa
   }
 });
 
-app.put('/api/v1/vault/credentials/:id', requireApiToken('vault:write'), vaultApiRateLimit, async (req, res) => {
+app.put('/api/v1/vault/credentials/:id', requireApiToken('vault:update'), vaultApiRateLimit, async (req, res) => {
   try {
     const credentialId = parsePositiveId(req.params.id);
     if (!credentialId) {
@@ -750,7 +770,7 @@ app.put('/api/v1/vault/credentials/:id', requireApiToken('vault:write'), vaultAp
   }
 });
 
-app.delete('/api/v1/vault/credentials/:id', requireApiToken('vault:write'), vaultApiRateLimit, async (req, res) => {
+app.delete('/api/v1/vault/credentials/:id', requireApiToken('vault:delete'), vaultApiRateLimit, async (req, res) => {
   try {
     const credentialId = parsePositiveId(req.params.id);
     if (!credentialId) {
@@ -785,6 +805,221 @@ app.get('/api/v1/vault/credentials/:id/secret', requireApiToken('vault:secret'),
     }
 
     res.json({ ok: true, secret });
+  } catch (error) {
+    sendApiError(res, error);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 文件工坊对外 API（v1）—— 用汐航令牌直接上传，免走 SSO 四步链路
+// ---------------------------------------------------------------------------
+// 背景：文件工坊（191251.xyz）整站挂在汐航 SSO 后面，外部脚本想传一个文件必须
+// 先拿会话 → 算 cookie 签名 → 换 SSO ticket → 换子站会话，四步且 120 秒过期。
+// 这里在汐航侧包一层：调用方只需 `X-Api-Token`（或 Bearer），后端用令牌持有人的
+// 身份在内部签一张 ticket，换到文件工坊会话后转发上传，把结果原样返回。
+//
+// 设计取舍：
+// - 不关文件工坊的 SSO 保护（那是用户故意加的门），只在汐航内部代持身份。
+// - 令牌持有人必须对「文件工坊」站点有访问权限，否则签不出 ticket（沿用现有授权模型）。
+// - 上传走服务端到服务端，不落盘：文件在内存里直接转发，避免临时文件泄漏。
+
+const FILE_WORKSHOP_SITE_URL = process.env.FILE_WORKSHOP_SITE_URL || 'https://191251.xyz/upload/';
+const FILE_WORKSHOP_UPLOAD_URL = process.env.FILE_WORKSHOP_UPLOAD_URL || 'https://191251.xyz/upload/upload.php';
+const FILE_WORKSHOP_MAX_BYTES = Number(process.env.FILE_WORKSHOP_MAX_BYTES || 20 * 1024 * 1024);
+
+const fileApiRateLimit = rateLimit({
+  windowMs: 1000 * 60,
+  max: 60,
+  key: (req) => `file-api:${req.apiTokenId || req.ip}`
+});
+
+// 找「文件工坊」站点 id：优先环境变量，否则从 nav_sites 里按 URL 模糊匹配。
+async function resolveFileWorkshopSiteId() {
+  const fromEnv = parsePositiveId(process.env.FILE_WORKSHOP_SITE_ID);
+  if (fromEnv) return fromEnv;
+  const groups = await getSiteGroups();
+  const sites = groups.flatMap((group) => group.sites || []);
+  const site = sites.find((item) => /191251\.xyz/.test(String(item.url || '')));
+  return site ? Number(site.id) : null;
+}
+
+// 用令牌持有人的身份签一张 SSO ticket，再换到文件工坊会话。
+// 返回 cookie 字符串（xihang_sid=...），失败抛错。
+//
+// 会话缓存：文件工坊的 xihang_sid 有效期 8 小时，而 SSO ticket 只有 120 秒且
+// 一次性。每传一个文件都重走一遍换票既慢又容易撞上对端的偶发 401（实测约 1/15
+// 概率），所以这里按「用户 + 站点」缓存会话，过期前复用。
+// 缓存只在内存里，进程重启即失效——不需要持久化，重新换一次就行。
+const FILE_WORKSHOP_SESSION_TTL_MS = 6 * 60 * 60 * 1000; // 保守取 6h（对端给 8h）
+const fileWorkshopSessions = new Map(); // key: userId -> { cookie, expiresAt }
+
+async function fetchFileWorkshopSessionOnce(apiUser, siteId) {
+  await cleanExpiredSsoTickets();
+  const ticket = crypto.randomBytes(32).toString('hex');
+  const systemSettings = await listSystemSettings();
+  const ttl = Number(systemSettings.ssoTicketTtlSeconds || ssoTicketTtlSeconds) || ssoTicketTtlSeconds;
+  await createSsoTicket({
+    ticket,
+    targetUrl: FILE_WORKSHOP_SITE_URL,
+    user: apiUser,
+    expiresAt: new Date(Date.now() + ttl * 1000)
+  });
+
+  const entry = new URL(FILE_WORKSHOP_SITE_URL);
+  entry.searchParams.set('sso_ticket', ticket);
+
+  const response = await fetch(entry.toString(), {
+    redirect: 'manual',
+    signal: AbortSignal.timeout(20000)
+  });
+  const cookies = typeof response.headers.getSetCookie === 'function'
+    ? response.headers.getSetCookie()
+    : [response.headers.get('set-cookie')].filter(Boolean);
+  const cookie = cookies.filter(Boolean).map((c) => c.split(';')[0]).join('; ');
+  if (!cookie) {
+    const error = new Error(`换取文件工坊会话失败（HTTP ${response.status}，没有拿到 cookie）。`);
+    error.status = 502;
+    throw error;
+  }
+  return cookie;
+}
+
+async function openFileWorkshopSession(apiUser, { forceRefresh = false } = {}) {
+  const siteId = await resolveFileWorkshopSiteId();
+  if (!siteId) throw new Error('未找到文件工坊站点配置（nav_sites 里没有 191251.xyz）。');
+
+  // 校验该用户确实有文件工坊的访问权限，避免越权。
+  const groups = await getSiteGroupsForUser(apiUser);
+  const allowed = groups.flatMap((group) => group.sites || [])
+    .some((item) => Number(item.id) === Number(siteId));
+  if (!allowed) throw Object.assign(new Error('该令牌的持有人没有文件工坊的访问权限。'), { status: 403 });
+
+  const cacheKey = String(apiUser.id);
+  const cached = fileWorkshopSessions.get(cacheKey);
+  if (!forceRefresh && cached && cached.expiresAt > Date.now()) {
+    return cached.cookie;
+  }
+
+  // 对端偶发 401，重试一次即可覆盖绝大多数情况
+  let lastError;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const cookie = await fetchFileWorkshopSessionOnce(apiUser, siteId);
+      fileWorkshopSessions.set(cacheKey, {
+        cookie,
+        expiresAt: Date.now() + FILE_WORKSHOP_SESSION_TTL_MS
+      });
+      return cookie;
+    } catch (error) {
+      lastError = error;
+      if (attempt === 0) await new Promise((r) => setTimeout(r, 600));
+    }
+  }
+  throw lastError;
+}
+
+app.post('/api/v1/files/upload', requireApiToken('files:upload'), fileApiRateLimit, async (req, res) => {
+  try {
+    const filename = String(req.headers['x-file-name'] || req.query.name || '').trim();
+    if (!filename) {
+      res.status(400).json({ ok: false, message: '请通过 X-File-Name 请求头提供文件名。' });
+      return;
+    }
+    if (/[\\/\x00-\x1f\x7f]/.test(filename)) {
+      res.status(400).json({ ok: false, message: '文件名包含非法字符。' });
+      return;
+    }
+
+    // 收集原始请求体（application/octet-stream 直传，最省事且不依赖 multipart 解析）
+    const chunks = [];
+    let total = 0;
+    for await (const chunk of req) {
+      total += chunk.length;
+      if (total > FILE_WORKSHOP_MAX_BYTES) {
+        res.status(413).json({
+          ok: false,
+          message: `文件超过上限 ${Math.round(FILE_WORKSHOP_MAX_BYTES / 1024 / 1024)} MB。`
+        });
+        return;
+      }
+      chunks.push(chunk);
+    }
+    const buffer = Buffer.concat(chunks);
+    if (!buffer.length) {
+      res.status(400).json({ ok: false, message: '请求体为空，没有文件内容。' });
+      return;
+    }
+
+    const cookie = await openFileWorkshopSession(req.apiUser);
+
+    const form = new FormData();
+    form.append('file', new Blob([buffer]), filename);
+    let upstream = await fetch(FILE_WORKSHOP_UPLOAD_URL, {
+      method: 'POST',
+      headers: { cookie },
+      body: form
+    });
+    let text = await upstream.text();
+
+    // 缓存的会话可能已被对端失效（8 小时到期或重启），表现为「未登录」。
+    // 这时强制换一张新会话重试一次，而不是把错误抛给调用方。
+    if (/未登录|登录已过期|请从汐航工作台进入|登录票据无效/.test(text)) {
+      fileWorkshopSessions.delete(String(req.apiUser.id));
+      const freshCookie = await openFileWorkshopSession(req.apiUser, { forceRefresh: true });
+      const retryForm = new FormData();
+      retryForm.append('file', new Blob([buffer]), filename);
+      upstream = await fetch(FILE_WORKSHOP_UPLOAD_URL, {
+        method: 'POST',
+        headers: { cookie: freshCookie },
+        body: retryForm
+      });
+      text = await upstream.text();
+    }
+
+    let payload;
+    try {
+      payload = JSON.parse(text);
+    } catch {
+      payload = { raw: text.slice(0, 500) };
+    }
+
+    if (!upstream.ok || payload.status !== 'ok') {
+      res.status(502).json({
+        ok: false,
+        message: '文件工坊上传失败。',
+        upstreamStatus: upstream.status,
+        upstream: payload
+      });
+      return;
+    }
+
+    res.json({
+      ok: true,
+      file: payload.file,
+      url: payload.url,
+      size: payload.size,
+      ext: payload.ext,
+      id: payload.id
+    });
+  } catch (error) {
+    const status = error?.status || 500;
+    res.status(status).json({ ok: false, message: error?.message || '上传失败。' });
+  }
+});
+
+// 列出本令牌上传过的文件（按调用日志里的成功记录）
+app.get('/api/v1/files/uploads', requireApiToken('files:list'), fileApiRateLimit, async (req, res) => {
+  try {
+    const db = getPool();
+    const [rows] = await db.query(
+      `SELECT id, path, status_code AS statusCode, created_at AS createdAt
+       FROM api_token_logs
+       WHERE token_id = ? AND status_code = 200 AND path LIKE '%/files/upload%'
+       ORDER BY created_at DESC
+       LIMIT 100`,
+      [req.apiTokenId]
+    );
+    res.json({ ok: true, total: rows.length, uploads: rows });
   } catch (error) {
     sendApiError(res, error);
   }
@@ -1091,7 +1326,11 @@ app.post('/api/api-center/tokens', requireLogin, async (req, res, next) => {
     const created = await createApiToken(ownerUserId, {
       name: req.body?.name,
       scopes: requested,
-      expiresInDays: req.body?.expiresInDays
+      expiresInDays: req.body?.expiresInDays,
+      ipAllowlist: req.body?.ipAllowlist,
+      rateLimitPerMin: req.body?.rateLimitPerMin,
+      quotaTotal: req.body?.quotaTotal,
+      note: req.body?.note
     });
 
     await writeAudit(
@@ -1099,10 +1338,94 @@ app.post('/api/api-center/tokens', requireLogin, async (req, res, next) => {
       'api_token.create',
       'api_token',
       String(created.apiToken.id),
-      `创建 API 令牌「${created.apiToken.name}」，权限：${created.apiToken.scopes.join(', ')}`
+      `创建 API 令牌「${created.apiToken.name}」，权限：${created.apiToken.scopes.join(', ')}` +
+        (created.apiToken.ipAllowlist ? `，IP 白名单：${created.apiToken.ipAllowlist}` : '') +
+        (created.apiToken.quotaTotal ? `，配额：${created.apiToken.quotaTotal} 次` : '')
     );
 
     res.status(201).json({ ok: true, ...created });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// 修改已有令牌：权限、IP 白名单、限流、配额、备注、有效期。
+// 不重新生成 token 明文 —— 已接入的系统不用改配置就能收紧或放开权限。
+app.patch('/api/api-center/tokens/:id', requireLogin, async (req, res, next) => {
+  try {
+    const admin = isAdminUser(req.session.user);
+    const tokenId = parsePositiveId(req.params.id);
+    if (!tokenId) {
+      res.status(400).json({ ok: false, message: '令牌 ID 无效。' });
+      return;
+    }
+
+    const body = req.body || {};
+
+    // 普通用户不能把权限提到管理员专属，也不能改别人的令牌。
+    if (Array.isArray(body.scopes)) {
+      const requested = body.scopes.map((s) => String(s).trim()).filter(Boolean);
+      const blocked = admin ? [] : requested.filter((scope) => isAdminOnlyScope(scope));
+      if (blocked.length > 0) {
+        res.status(403).json({ ok: false, message: `这些权限仅管理员可授予：${blocked.join(', ')}。` });
+        return;
+      }
+    }
+
+    // 管理员可改任意令牌；普通用户只能改自己的。
+    // 归属以数据库里的真实 user_id 为准 —— 管理员看「全站」时列表里的是别人的令牌，
+    // 按操作者 id 过滤会查不到，表现为莫名其妙的 404。
+    let ownerUserId = req.session.user.id;
+    let ownerId = null;
+    if (admin) {
+      const [ownerRows] = await getPool().query('SELECT user_id AS userId FROM api_tokens WHERE id = ? LIMIT 1', [tokenId]);
+      if (!ownerRows.length) {
+        res.status(404).json({ ok: false, message: '令牌不存在。' });
+        return;
+      }
+      ownerUserId = ownerRows[0].userId;
+      ownerId = ownerRows[0].userId;
+    }
+
+    const result = await updateApiToken(ownerUserId, tokenId, {
+      scopes: body.scopes,
+      name: body.name,
+      note: body.note,
+      ipAllowlist: body.ipAllowlist,
+      rateLimitPerMin: body.rateLimitPerMin,
+      quotaTotal: body.quotaTotal,
+      resetQuota: Boolean(body.resetQuota),
+      expiresInDays: body.expiresInDays
+    }, { ownerId });
+
+    if (!result) {
+      res.status(404).json({ ok: false, message: '令牌不存在，或无权修改。' });
+      return;
+    }
+
+    if (!result.changed.length) {
+      res.json({ ok: true, apiToken: result.apiToken, changed: [] });
+      return;
+    }
+
+    const describe = (item) => {
+      if (item.field === 'scopes') {
+        const from = (item.from || []).join(', ') || '（无）';
+        const to = (item.to || []).join(', ') || '（无）';
+        return `权限 ${from} → ${to}`;
+      }
+      return `${item.field}: ${item.from ?? '（空）'} → ${item.to ?? '（空）'}`;
+    };
+
+    await writeAudit(
+      req,
+      'api_token.update',
+      'api_token',
+      String(result.apiToken.id),
+      `修改 API 令牌「${result.apiToken.name}」：${result.changed.map(describe).join('；')}`
+    );
+
+    res.json({ ok: true, apiToken: result.apiToken, changed: result.changed });
   } catch (error) {
     next(error);
   }
@@ -1943,6 +2266,49 @@ function readApiToken(req) {
   return String(req.get('x-api-token') || '').trim();
 }
 
+// 判断请求来源 IP 是否落在令牌白名单内。
+// 白名单为空 = 不限制；支持单 IP 与 IPv4 CIDR。
+// 注意取 req.ip 时要考虑反代：nginx 已设 X-Forwarded-For，express 的 trust proxy
+// 决定 req.ip 是真客户 IP 还是 127.0.0.1。本项目已开启 trust proxy。
+function ipInAllowlist(clientIp, allowlist) {
+  const list = String(allowlist || '').split(',').map((s) => s.trim()).filter(Boolean);
+  if (list.length === 0) return true;
+  const normalize = (ip) => String(ip || '').replace(/^::ffff:/, '').trim();
+  const ip = normalize(clientIp);
+  if (!ip) return false;
+
+  const toLong = (v) => {
+    const parts = v.split('.');
+    if (parts.length !== 4) return null;
+    let n = 0;
+    for (const p of parts) {
+      const x = Number(p);
+      if (!Number.isInteger(x) || x < 0 || x > 255) return null;
+      n = n * 256 + x;
+    }
+    return n;
+  };
+
+  const ipLong = toLong(ip);
+  if (ipLong === null) return false;
+
+  for (const entry of list) {
+    const [base, bitsRaw] = entry.split('/');
+    const baseLong = toLong(base);
+    if (baseLong === null) continue;
+    if (bitsRaw === undefined) {
+      if (baseLong === ipLong) return true;
+      continue;
+    }
+    const bits = Number(bitsRaw);
+    if (!Number.isInteger(bits) || bits < 0 || bits > 32) continue;
+    // 用位掩码比较网段：/0 全放行，/32 等价单 IP
+    const mask = bits === 0 ? 0 : (0xffffffff << (32 - bits)) >>> 0;
+    if (((baseLong & mask) >>> 0) === ((ipLong & mask) >>> 0)) return true;
+  }
+  return false;
+}
+
 function requireApiToken(...requiredScopes) {
   return (req, res, next) => {
     Promise.resolve()
@@ -1967,7 +2333,18 @@ function requireApiToken(...requiredScopes) {
           return;
         }
 
-        const missing = requiredScopes.filter((scope) => !resolved.scopes.includes(scope));
+        // 来源 IP 白名单：配了就只认这些地址，防止令牌泄露后被任意机器使用。
+        if (!ipInAllowlist(req.ip, resolved.ipAllowlist)) {
+          logCall(403, resolved.tokenId, resolved.user.id);
+          res.status(403).json({
+            ok: false,
+            message: `来源 IP ${req.ip} 不在该令牌的允许列表内。`
+          });
+          return;
+        }
+
+        const held = expandApiScopes(resolved.scopes);
+        const missing = requiredScopes.filter((scope) => !held.has(scope));
         if (missing.length > 0) {
           logCall(403, resolved.tokenId, resolved.user.id);
           res.status(403).json({
@@ -1981,6 +2358,20 @@ function requireApiToken(...requiredScopes) {
         req.apiUser = resolved.user;
         req.apiTokenId = resolved.tokenId;
         req.apiScopes = resolved.scopes;
+        req.apiScopesExpanded = [...held];
+
+        // 配额必须在这里「原子抢占」并 await：并发请求下若先查后写或异步不等待，
+        // 多个请求会同时看到剩余额度，配额就被穿透了（实测过）。
+        const quotaOk = await consumeApiTokenQuota(resolved.tokenId, resolved.quotaTotal);
+        if (!quotaOk) {
+          logCall(401, resolved.tokenId, resolved.user.id);
+          res.status(401).json({
+            ok: false,
+            message: '该 API Token 的累计调用配额已用尽，请联系管理员重新签发。'
+          });
+          return;
+        }
+
         touchApiTokenLastUsed(resolved.tokenId).catch(() => {});
 
         // 响应结束后按真实状态码补记日志。
