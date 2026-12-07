@@ -569,11 +569,14 @@ body.password-reference-page {
 }
 
 .vben-shell.console-page .dashboard-stats .stat-semantic-icon {
-  top: 16px;
-  right: 16px;
-  width: 20px;
-  height: 20px;
-  color: var(--sui-label-4);
+  top: 14px;
+  right: 14px;
+  width: 24px;
+  height: 24px;
+  /* 原来 20px + --sui-label-4（58% 透明）：深色底上几乎看不见，读起来像装饰性水印。
+     放大到 24px 并提到 --sui-label-2（76%），让它真的能标识这张卡片是什么指标。 */
+  color: var(--sui-label-2);
+  opacity: .9;
 }
 
 /* ---------------------------------------------------------------------------
@@ -584,16 +587,21 @@ body.password-reference-page {
    hover — the whole card is already the hit target.
    ------------------------------------------------------------------------- */
 .vben-shell.console-page .system-grid {
-  grid-template-columns: repeat(auto-fill, minmax(268px, 1fr));
+  /* 11 张卡在 4 列下会剩 3 张，最后一行右侧空一大块。
+     auto-fit 让列数随实际卡片数收缩，末行不会出现"缺口"。 */
+  grid-template-columns: repeat(auto-fit, minmax(268px, 1fr));
   gap: 10px;
 }
 
 .vben-shell.console-page .system-card {
-  grid-template-columns: 34px minmax(0, 1fr);
+  grid-template-columns: 38px minmax(0, 1fr);
   grid-template-rows: auto 1fr auto;
   min-height: 116px;
-  padding: 14px 16px;
-  gap: 10px 12px;
+  /* 固定高度而不是 min-height：让同一行里带标签/无标签的卡片底边严格对齐。
+     描述是 -webkit-line-clamp:2，不会撑破这个高度。 */
+  height: 116px;
+  padding: 13px 15px 11px;
+  gap: 8px 12px;
   border-radius: 12px;
   will-change: transform;
 }
@@ -610,18 +618,29 @@ body.password-reference-page {
 }
 
 .vben-shell.console-page .system-icon {
-  width: 34px;
-  height: 34px;
-  border-radius: 9px;
+  width: 38px;
+  height: 38px;
+  border-radius: 10px;
   font-size: 16px;
-  background: var(--sui-fill) !important;
-  border: 1px solid var(--line);
+  /* 图标底色跟随自身色相：--icon-tint 由 main.js 按站点写入，
+     这样 24 个入口在扫视时靠色块就能分区，不用逐个读标题。 */
+  background: color-mix(in srgb, var(--icon-tint, var(--sui-fill)) 20%, transparent) !important;
+  border: 1px solid color-mix(in srgb, var(--icon-tint, var(--line)) 32%, transparent);
   color: var(--sui-label);
-  transition: transform var(--sui-duration) var(--sui-spring);
+  transition:
+    transform var(--sui-duration) var(--sui-spring),
+    background var(--sui-duration-fast) var(--sui-snappy);
 }
 
 .vben-shell.console-page .system-card:hover .system-icon {
-  transform: scale(1.04);
+  transform: scale(1.06);
+  background: color-mix(in srgb, var(--icon-tint, var(--sui-fill-2)) 30%, transparent) !important;
+}
+
+/* 图标本体放大到 22px：19px 在 38px 的框里留白过多，视觉上像没加载出来。 */
+.vben-shell.console-page .system-icon svg {
+  width: 22px;
+  height: 22px;
 }
 
 .vben-shell.console-page .system-card-body p {
@@ -630,13 +649,28 @@ body.password-reference-page {
   color: var(--sui-label-3);
 }
 
+/* 无标签卡片：脚注已不渲染，再压掉为脚注预留的那一行，
+   否则 grid-template-rows 的 auto 1fr auto 会在底部留出一条空白带。 */
+.vben-shell.console-page .system-card.is-bare {
+  grid-template-rows: auto auto;
+  align-content: start;
+  /* 和带标签卡片的下沿对齐：不用 78px 的自适应高度，否则同一行里
+     有标签/无标签的卡片底边参差，扫视时行不成行。 */
+  min-height: 114px;
+  padding: 12px 15px;
+}
+
+.vben-shell.console-page .system-card.is-bare .system-card-body {
+  align-self: start;
+}
+
 /* Fixed foot slot: cards without tags used to leave the arrow floating on the
    baseline of a two-line description while tagged neighbours pushed theirs
    down, so no two cards in a row agreed on where their bottom edge was. */
 .vben-shell.console-page .system-card-foot {
   align-items: center;
-  min-height: 20px;
-  padding-top: 9px;
+  min-height: 18px;
+  padding-top: 7px;
   border-top: 1px solid var(--sui-separator);
 }
 
@@ -702,7 +736,7 @@ body.password-reference-page {
 }
 
 .vben-shell.console-page .infrastructure-section .system-icon {
-  background: var(--sui-fill) !important;
+  /* 保留按站点色相着色（原来这里强制灰底灰字，把 7 个基础设施入口压成了同一片） */
   color: var(--sui-label-2);
 }
 
@@ -739,15 +773,47 @@ body.password-reference-page {
   font-weight: 620;
 }
 
+/* 分组标题：原来 h3 只有 13px，和卡片标题同大，滚动时看不出分组层级，
+   只能逐条读卡片才知道「这一块是干什么的」。这里给每个分组一条左侧色条
+   + 更大的标题，扫视时先认颜色和区块，再读具体卡片。 */
+.vben-shell.console-page .system-section-head {
+  position: relative;
+  padding-left: 12px;
+}
+
+.vben-shell.console-page .system-section-head::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 2px;
+  bottom: 2px;
+  width: 3px;
+  border-radius: 999px;
+  background: var(--section-accent, var(--primary));
+  opacity: .85;
+}
+
 .vben-shell.console-page .system-section-head h3 {
-  font-size: var(--sui-text-body);
-  font-weight: 620;
+  font-size: 16px;
+  font-weight: 700;
+  letter-spacing: -.015em;
+  color: var(--sui-label);
 }
 
 .vben-shell.console-page .system-section-head p,
 .vben-shell.console-page .system-section-head > span {
   font-size: var(--sui-text-caption);
   color: var(--sui-label-3);
+}
+
+/* 「N 个应用」做成小胶囊，和标题形成层级，而不是一行灰字。 */
+.vben-shell.console-page .system-section-head > span {
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: var(--sui-fill);
+  color: var(--sui-label-3);
+  font-weight: 550;
+  white-space: nowrap;
 }
 
 /* ---------------------------------------------------------------------------
