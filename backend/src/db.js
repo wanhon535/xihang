@@ -766,7 +766,7 @@ export const API_MODULES = [
   {
     key: 'files',
     label: '文件工坊',
-    description: '上传文件到文件工坊（191251.xyz），免去每次走 SSO 登录',
+    description: '上传文件到文件工坊，免去每次走 SSO 登录',
     permissions: [
       { key: 'files:upload', label: '上传文件', description: '上传文件并拿到公网下载链接，不能删除已有文件', risk: 'medium' },
       { key: 'files:list', label: '列出已上传', description: '查看本令牌上传过的文件清单', risk: 'low' }

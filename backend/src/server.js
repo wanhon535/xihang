@@ -813,7 +813,7 @@ app.get('/api/v1/vault/credentials/:id/secret', requireApiToken('vault:secret'),
 // ---------------------------------------------------------------------------
 // 文件工坊对外 API（v1）—— 用汐航令牌直接上传，免走 SSO 四步链路
 // ---------------------------------------------------------------------------
-// 背景：文件工坊（191251.xyz）整站挂在汐航 SSO 后面，外部脚本想传一个文件必须
+// 背景：文件工坊（upload.xigouoa.xyz）整站挂在汐航 SSO 后面，外部脚本想传一个文件必须
 // 先拿会话 → 算 cookie 签名 → 换 SSO ticket → 换子站会话，四步且 120 秒过期。
 // 这里在汐航侧包一层：调用方只需 `X-Api-Token`（或 Bearer），后端用令牌持有人的
 // 身份在内部签一张 ticket，换到文件工坊会话后转发上传，把结果原样返回。
@@ -823,8 +823,8 @@ app.get('/api/v1/vault/credentials/:id/secret', requireApiToken('vault:secret'),
 // - 令牌持有人必须对「文件工坊」站点有访问权限，否则签不出 ticket（沿用现有授权模型）。
 // - 上传走服务端到服务端，不落盘：文件在内存里直接转发，避免临时文件泄漏。
 
-const FILE_WORKSHOP_SITE_URL = process.env.FILE_WORKSHOP_SITE_URL || 'https://191251.xyz/upload/';
-const FILE_WORKSHOP_UPLOAD_URL = process.env.FILE_WORKSHOP_UPLOAD_URL || 'https://191251.xyz/upload/upload.php';
+const FILE_WORKSHOP_SITE_URL = process.env.FILE_WORKSHOP_SITE_URL || 'https://upload.xigouoa.xyz/';
+const FILE_WORKSHOP_UPLOAD_URL = process.env.FILE_WORKSHOP_UPLOAD_URL || 'https://upload.xigouoa.xyz/upload.php';
 const FILE_WORKSHOP_MAX_BYTES = Number(process.env.FILE_WORKSHOP_MAX_BYTES || 20 * 1024 * 1024);
 
 const fileApiRateLimit = rateLimit({
@@ -839,7 +839,7 @@ async function resolveFileWorkshopSiteId() {
   if (fromEnv) return fromEnv;
   const groups = await getSiteGroups();
   const sites = groups.flatMap((group) => group.sites || []);
-  const site = sites.find((item) => /191251\.xyz/.test(String(item.url || '')));
+  const site = sites.find((item) => /upload\.xigouoa\.xyz|191251\.xyz/.test(String(item.url || '')));
   return site ? Number(site.id) : null;
 }
 
@@ -886,7 +886,7 @@ async function fetchFileWorkshopSessionOnce(apiUser, siteId) {
 
 async function openFileWorkshopSession(apiUser, { forceRefresh = false } = {}) {
   const siteId = await resolveFileWorkshopSiteId();
-  if (!siteId) throw new Error('未找到文件工坊站点配置（nav_sites 里没有 191251.xyz）。');
+  if (!siteId) throw new Error('未找到文件工坊站点配置（nav_sites 里没有 upload.xigouoa.xyz）。');
 
   // 校验该用户确实有文件工坊的访问权限，避免越权。
   const groups = await getSiteGroupsForUser(apiUser);
@@ -1833,6 +1833,9 @@ app.post('/api/admin/dingtalk/wiki-sync', requireLogin, requireAdmin, async (req
     next(error);
   }
 });
+
+import { quickRouter, initQuick } from './quick-info.js';
+app.use('/api/knowledge-quick', requireLogin, quickRouter(getPool));
 
 app.get('/api/knowledge-base', requireLogin, async (req, res, next) => {
   try {
@@ -3294,6 +3297,7 @@ function sessionUserFromDb(user) {
 }
 
 initDatabase()
+  .then(() => initQuick(getPool()))
   .then(() => {
     app.listen(port, () => {
       console.log(`汐航 API is running at http://localhost:${port}`);
